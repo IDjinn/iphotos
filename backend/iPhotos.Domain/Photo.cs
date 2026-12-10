@@ -199,6 +199,61 @@ public sealed class Photo
     }
 
     /// <summary>
+    /// Applies import metadata to an existing row when the same bytes are imported
+    /// again (e.g. a re-import whose sidecar now resolves, or a sidecar that changed).
+    /// Authoritative values (Takeout sidecar) update the row, mirroring first-import
+    /// precedence where the seed wins over EXIF; non-authoritative values (date-folder
+    /// fallback) only fill gaps. Absent values never clear anything; GPS moves as a
+    /// pair. Valid in any state. Returns whether anything changed.
+    /// </summary>
+    public bool ApplyReimportMetadata(
+        DateTimeOffset? takenAt,
+        bool takenAtAuthoritative,
+        double? gpsLatitude,
+        double? gpsLongitude,
+        string? title,
+        string? description,
+        bool authoritative,
+        DateTimeOffset now)
+    {
+        var changed = false;
+        if (takenAt is not null && TakenAt != takenAt && (TakenAt is null || takenAtAuthoritative))
+        {
+            TakenAt = takenAt;
+            changed = true;
+        }
+
+        var hasGps = gpsLatitude is not null || gpsLongitude is not null;
+        var gpsDiffers = GpsLatitude != gpsLatitude || GpsLongitude != gpsLongitude;
+        if (hasGps && gpsDiffers && ((GpsLatitude is null && GpsLongitude is null) || authoritative))
+        {
+            GpsLatitude = gpsLatitude;
+            GpsLongitude = gpsLongitude;
+            changed = true;
+        }
+
+        if (NullIfEmpty(title) is { } newTitle && Title != newTitle && (Title is null || authoritative))
+        {
+            Title = newTitle;
+            changed = true;
+        }
+
+        if (NullIfEmpty(description) is { } newDescription && Description != newDescription
+            && (Description is null || authoritative))
+        {
+            Description = newDescription;
+            changed = true;
+        }
+
+        if (changed)
+        {
+            Touch(now);
+        }
+
+        return changed;
+    }
+
+    /// <summary>
     /// Marks the stored bytes as storage-saver processed: the original upload was
     /// replaced by the compressed/transcoded result (hash, size and mime updated
     /// alongside by the caller).

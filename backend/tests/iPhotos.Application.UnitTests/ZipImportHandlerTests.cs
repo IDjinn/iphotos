@@ -383,6 +383,166 @@ public class ZipImportHandlerTests
         photo.Title.ShouldBe("Happy day");
     }
 
+    // ── Takeout sidecar naming quirks ───────────────────────────────────────
+
+    private static byte[] TitleSidecar(string title) => Bytes($"{{\"title\": \"{title}\"}}");
+
+    [Theory]
+    [InlineData("IMG_20230812_154512345.jpg.supplemental-metad.json")]
+    [InlineData("IMG_20230812_154512345.jpg.supplemental-me.json")]
+    [InlineData("IMG_20230812_154512345.jpg.suppl.json")]
+    [InlineData("IMG_20230812_154512345.jpg.s.json")]
+    public async Task Process_TruncatedSupplementalSuffix_StillPairs(string sidecarName)
+    {
+        var zip = BuildZip(
+            ("Takeout/Google Photos/2023/IMG_20230812_154512345.jpg", Bytes("jpeg")),
+            ($"Takeout/Google Photos/2023/{sidecarName}", TitleSidecar("truncated")));
+        var job = NewJob(zip);
+
+        await NewHandler().ProcessJobAsync(job);
+
+        _photos.Photos.Single().Title.ShouldBe("truncated");
+    }
+
+    [Fact]
+    public async Task Process_TruncatedLongMediaName_PairsByPrefix()
+    {
+        var zip = BuildZip(
+            ("Screenshot_2019-06-29-18-16-28-091_com.instagram.android.jpg", Bytes("jpeg")),
+            ("Screenshot_2019-06-29-18-16-28-091_com.instagram.an.json", TitleSidecar("long")));
+        var job = NewJob(zip);
+
+        await NewHandler().ProcessJobAsync(job);
+
+        _photos.Photos.Single().Title.ShouldBe("long");
+    }
+
+    [Fact]
+    public async Task Process_ShortSidecarName_DoesNotPrefixMatchOtherFiles()
+    {
+        var zip = BuildZip(
+            ("IMG_12.jpg", Bytes("jpeg-12")),
+            ("IMG_123.jpg", Bytes("jpeg-123")),
+            ("IMG_12.json", TitleSidecar("twelve")));
+        var job = NewJob(zip);
+
+        await NewHandler().ProcessJobAsync(job);
+
+        _photos.Photos.Single(p => p.FileName == "IMG_12.jpg").Title.ShouldBe("twelve");
+        _photos.Photos.Single(p => p.FileName == "IMG_123.jpg").Title.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Process_NumberedDuplicates_EachPairsWithItsOwnSidecar()
+    {
+        var zip = BuildZip(
+            ("photo.jpg", Bytes("jpeg-0")),
+            ("photo(1).jpg", Bytes("jpeg-1")),
+            ("photo(2).jpg", Bytes("jpeg-2")),
+            ("photo.jpg.supplemental-metadata.json", TitleSidecar("zero")),
+            ("photo.jpg.supplemental-metadata(1).json", TitleSidecar("one")),
+            ("photo.jpg(2).json", TitleSidecar("two")));
+        var job = NewJob(zip);
+
+        await NewHandler().ProcessJobAsync(job);
+
+        job.Imported.ShouldBe(3);
+        _photos.Photos.Single(p => p.FileName == "photo.jpg").Title.ShouldBe("zero");
+        _photos.Photos.Single(p => p.FileName == "photo(1).jpg").Title.ShouldBe("one");
+        _photos.Photos.Single(p => p.FileName == "photo(2).jpg").Title.ShouldBe("two");
+    }
+
+    [Fact]
+    public async Task Process_LiteralParenthesesName_PrefersExactSidecar()
+    {
+        var zip = BuildZip(
+            ("party(1).jpg", Bytes("jpeg")),
+            ("party(1).jpg.supplemental-metadata.json", TitleSidecar("literal")));
+        var job = NewJob(zip);
+
+        await NewHandler().ProcessJobAsync(job);
+
+        _photos.Photos.Single().Title.ShouldBe("literal");
+    }
+
+    [Theory]
+    [InlineData("IMG_7.jpg", "IMG_7-edited.jpg")]
+    [InlineData("IMG_7.jpg", "IMG_7-editado.jpg")]
+    [InlineData("IMG_7.JPG", "IMG_7-bearbeitet.JPG")]
+    public async Task Process_EditedCopy_BorrowsOriginalSidecar(string original, string edited)
+    {
+        const string sidecar = """{"title": "orig", "photoTakenTime": {"timestamp": "1700000000"}}""";
+        var zip = BuildZip(
+            (original, Bytes("jpeg-original")),
+            (edited, Bytes("jpeg-edited")),
+            ($"{original}.supplemental-metadata.json", Bytes(sidecar)));
+        var job = NewJob(zip);
+
+        await NewHandler().ProcessJobAsync(job);
+
+        job.Imported.ShouldBe(2);
+        _photos.Photos.ShouldAllBe(p => p.TakenAt == DateTimeOffset.FromUnixTimeSeconds(1700000000));
+    }
+
+    [Fact]
+    public async Task Process_ReimportWithSidecar_AppliesMetadataToDuplicate()
+    {
+        // First pass: the older importer could not pair the sidecar; only the
+        // date folder seeded a (midnight) takenAt.
+        await NewHandler().ProcessJobAsync(NewJob(BuildZip(("2023-11-14/a.jpg", Bytes("jpeg-a")))));
+        var photo = _photos.Photos.Single();
+        photo.TakenAt.ShouldBe(new DateTimeOffset(2023, 11, 14, 0, 0, 0, TimeSpan.Zero));
+        photo.Title.ShouldBeNull();
+
+        const string sidecar = """
+            {
+              "title": "sidecar title",
+              "description": "Beach day",
+              "photoTakenTime": { "timestamp": "1700000000" },
+              "geoDataExif": { "latitude": -23.2, "longitude": -44.7 }
+            }
+            """;
+        var second = NewJob(BuildZip(
+            ("2023-11-14/a.jpg", Bytes("jpeg-a")),
+            ("2023-11-14/a.jpg.supplemental-metadata.json", Bytes(sidecar))));
+        await NewHandler().ProcessJobAsync(second);
+
+        second.Duplicated.ShouldBe(1);
+        _photos.Photos.Count.ShouldBe(1);
+        photo.TakenAt.ShouldBe(DateTimeOffset.FromUnixTimeSeconds(1700000000));
+        photo.GpsLatitude.ShouldBe(-23.2);
+        photo.GpsLongitude.ShouldBe(-44.7);
+        photo.Title.ShouldBe("sidecar title");
+        photo.Description.ShouldBe("Beach day");
+    }
+
+    [Fact]
+    public async Task Process_ReimportWithFolderDateOnly_DoesNotOverrideExistingTakenAt()
+    {
+        var sidecar = Bytes("""{"photoTakenTime": {"timestamp": "1700000000"}}""");
+        await NewHandler().ProcessJobAsync(NewJob(BuildZip(("a.jpg", Bytes("jpeg-a")), ("a.jpg.json", sidecar))));
+
+        // Same bytes in a different date folder, no sidecar: the weaker folder date
+        // must not replace the sidecar time.
+        await NewHandler().ProcessJobAsync(NewJob(BuildZip(("2020-01-01/a.jpg", Bytes("jpeg-a")))));
+
+        _photos.Photos.Single().TakenAt.ShouldBe(DateTimeOffset.FromUnixTimeSeconds(1700000000));
+    }
+
+    [Fact]
+    public async Task Process_ReimportedVideoWithSidecar_BackfillsMissingMetadata()
+    {
+        await NewHandler().ProcessJobAsync(NewJob(BuildZip(("clip.mp4", Bytes("video")))));
+
+        var second = NewJob(BuildZip(
+            ("clip.mp4", Bytes("video")),
+            ("clip.mp4.json", Bytes("""{"photoTakenTime": {"timestamp": "1700000000"}}"""))));
+        await NewHandler().ProcessJobAsync(second);
+
+        second.Duplicated.ShouldBe(1);
+        _photos.Photos.Single().TakenAt.ShouldBe(DateTimeOffset.FromUnixTimeSeconds(1700000000));
+    }
+
     [Fact]
     public async Task Process_ReimportedZip_CountsEverythingAsDuplicated()
     {

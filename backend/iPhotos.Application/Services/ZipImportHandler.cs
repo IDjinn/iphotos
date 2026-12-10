@@ -209,7 +209,7 @@ public sealed class ZipImportHandler(
     private async Task ProcessEntryAsync(
         ZipImportJob job,
         ZipArchiveEntry entry,
-        Dictionary<string, ZipArchiveEntry> sidecars,
+        TakeoutMetadata.SidecarIndex sidecars,
         string workDir,
         HashSet<string> videoStems,
         Dictionary<string, Guid> importedPhotoStems,

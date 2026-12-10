@@ -92,6 +92,39 @@
 >    Delete é idempotente (arquivo já ido ⇒ sucesso) e falha só loga — a próxima
 >    passada tenta de novo.
 
+> **Revisão 2026-12-10 — casamento de sidecars robusto + reimport aplica metadata.**
+> Auditoria do import Takeout achou três buracos que perdiam metadata já suportada:
+> - **Nomes de sidecar fora do padrão** — `TakeoutMetadata.SidecarIndex` (por diretório,
+>   case-insensitive, NFC) agora decodifica: sufixo `.supplemental-metadata` truncado pelo
+>   teto de ~51 chars (`.supplemental-metad.json`, `.suppl.json`, `.s.json`); nome de mídia
+>   truncado (casado por prefixo, **só** quando o nome do sidecar tem ≥ 40 chars — evita
+>   `IMG_12.json` casar com `IMG_123.jpg`); duplicadas numeradas (`a(1).jpg` ↔
+>   `a.jpg(1).json` / `a.jpg.supplemental-metadata(1).json`); sidecar sem extensão
+>   (`IMG_1.json`). Nome exato sempre vence (`party(1).jpg` com sidecar literal).
+> - **Cópias editadas** — `a-edited.jpg` (e variantes localizadas `-editado`, `-bearbeitet`,
+>   `-modifié`, `-編集済み`…) não têm sidecar próprio e herdam o da original. Ambas são importadas.
+> - **Reimport de foto já salva** — antes só promovia live photo. Agora a duplicata recebe a
+>   metadata do import (`Photo.ApplyReimportMetadata`): valores do **sidecar** atualizam a
+>   linha (mesma precedência do 1º import, sidecar > EXIF); a **data de pasta** só preenche
+>   lacuna; valores ausentes nunca apagam nada; GPS move em par. Não há endpoint de edição
+>   de título/descrição, então nenhum valor do usuário é sobrescrito. Reimportar um Takeout
+>   antigo corrige a biblioteca sem re-upload.
+>
+> **Avaliação — export de dados do iCloud (privacy.apple.com → "Obter uma cópia dos seus
+> dados" → Fotos do iCloud)**: viável como **parser separado**, não reaproveita os sidecars
+> JSON. Formato (fontes comunitárias — PhotoMigrator, immich-go `from-icloud`; Apple não
+> documenta o layout): zips em partes (`iCloud Photos Part X of Y.zip`) com mídia original
+> em `Photos/`, metadados em `Photo Details.csv` / `Photo Details-N.csv` (colunas relatadas:
+> `imgName, fileChecksum, favorite, hidden, deleted, originalCreationDate, viewCount,
+> importDate`) e um CSV por álbum em `Albums/` (coluna `imgName`/`imageName`/`Images`).
+> Sem título/descrição, sem nomes de pessoas; GPS só via EXIF do arquivo. Aproveitável hoje:
+> `originalCreationDate` → `takenAt`, e `deleted` → pular itens apagados. `favorite`,
+> `hidden` e álbuns dependem de suporte no backend (inexistente — ver doc 09). Riscos: CSV
+> e arquivo podem cair em partes diferentes (precisa de índice persistido entre jobs ou
+> import multi-parte), formato/fuso de data não documentado, e relatos de export só com CSVs
+> (contas com Proteção Avançada de Dados). **Pré-requisito**: inspecionar um export real
+> antes de implementar.
+
 ## 1. Contexto atual
 
 - Library tab (`src/app/(tabs)/library.tsx`) já tem o padrão de "utility cards"
