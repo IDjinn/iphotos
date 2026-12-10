@@ -234,4 +234,60 @@ public class PhotoTests
         photo.GpsLatitude.ShouldBe(-22.9);
         photo.Title.ShouldBe("title only");
     }
+
+    private Photo ReadyPhoto(DateTimeOffset? exifTakenAt, double? lat = null, double? lon = null)
+    {
+        var photo = NewPhoto();
+        photo.MarkProcessing(Now);
+        photo.MarkReady(new PhotoMetadata(10, 10, exifTakenAt, null, null, lat, lon), Now);
+        return photo;
+    }
+
+    [Fact]
+    public void ApplyReimportMetadata_Authoritative_UpdatesExistingValues()
+    {
+        var photo = ReadyPhoto(new DateTimeOffset(2020, 6, 1, 0, 0, 0, TimeSpan.Zero), 1, 2);
+        var sidecarTakenAt = new DateTimeOffset(2025, 1, 1, 10, 30, 0, TimeSpan.Zero);
+
+        var changed = photo.ApplyReimportMetadata(
+            sidecarTakenAt, takenAtAuthoritative: true, -23.2, -44.7, " Title ", null,
+            authoritative: true, Now.AddMinutes(1));
+
+        changed.ShouldBeTrue();
+        photo.TakenAt.ShouldBe(sidecarTakenAt);
+        photo.GpsLatitude.ShouldBe(-23.2);
+        photo.GpsLongitude.ShouldBe(-44.7);
+        photo.Title.ShouldBe("Title");
+        photo.Description.ShouldBeNull();
+        photo.UpdatedAt.ShouldBe(Now.AddMinutes(1));
+    }
+
+    [Fact]
+    public void ApplyReimportMetadata_NonAuthoritative_OnlyFillsGaps()
+    {
+        var exifTakenAt = new DateTimeOffset(2020, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var photo = ReadyPhoto(exifTakenAt);
+
+        var changed = photo.ApplyReimportMetadata(
+            new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero), takenAtAuthoritative: false,
+            -23.2, -44.7, null, null, authoritative: false, Now.AddMinutes(1));
+
+        changed.ShouldBeTrue();
+        photo.TakenAt.ShouldBe(exifTakenAt);
+        photo.GpsLatitude.ShouldBe(-23.2);
+    }
+
+    [Fact]
+    public void ApplyReimportMetadata_SameOrAbsentValues_ReportsNoChange()
+    {
+        var photo = NewPhoto();
+        photo.SeedImportMetadata(Now, 1, 2, "t", "d");
+
+        photo.ApplyReimportMetadata(Now, true, 1, 2, "t", "d", true, Now.AddMinutes(1)).ShouldBeFalse();
+        photo.ApplyReimportMetadata(null, true, null, null, null, null, true, Now.AddMinutes(1)).ShouldBeFalse();
+
+        photo.Title.ShouldBe("t");
+        photo.GpsLatitude.ShouldBe(1);
+        photo.UpdatedAt.ShouldBe(Now);
+    }
 }

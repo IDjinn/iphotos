@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO.Compression;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -13,7 +14,9 @@ namespace iPhotos.Application.Services;
 /// </summary>
 public static class TakeoutMetadata
 {
-    private const string SupplementalSuffix = ".supplemental-metadata.json";
+    /// <summary>Current-layout sidecar marker (<c>&lt;media&gt;.supplemental-metadata.json</c>),
+    /// often truncated by Takeout's file-name cap.</summary>
+    private const string SupplementalMarker = "supplemental-metadata";
     private const string JsonSuffix = ".json";
 
     /// <summary>Full-date folder segments only: a year-only folder ("Fotos de 2025")
@@ -23,55 +26,226 @@ public static class TakeoutMetadata
         new(@"(?<!\d)(?<year>20\d{2})-(?<month>\d{2})-(?<day>\d{2})(?!\d)", RegexOptions.Compiled);
 
     /// <summary>
-    /// Indexes sidecar entries by the media path they describe (same directory as the
-    /// media file, case-insensitive, both Takeout sidecar layouts).
+    /// Indexes sidecar entries per directory, decoding the Takeout naming quirks
+    /// (see <see cref="SidecarIndex"/>).
     /// </summary>
-    public static Dictionary<string, ZipArchiveEntry> BuildSidecarIndex(IEnumerable<ZipArchiveEntry> entries)
+    public static SidecarIndex BuildSidecarIndex(IEnumerable<ZipArchiveEntry> entries)
     {
-        var index = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+        var index = new SidecarIndex();
         foreach (var entry in entries)
         {
-            var mediaPath = SidecarMediaPath(entry.FullName.Replace('\\', '/'));
-            if (mediaPath is not null)
-            {
-                index[mediaPath] = entry;
-            }
+            index.Add(entry);
         }
 
         return index;
     }
 
     /// <summary>
-    /// Resolves the import seed for a media entry: sidecar JSON when one sits next to
-    /// the file, with the date folder filling only a missing takenAt.
+    /// Resolves the import seed for a media entry: the sidecar JSON describing it (same
+    /// directory, any Takeout naming variant), with the date folder filling only a
+    /// missing takenAt.
     /// </summary>
-    public static PhotoImportSeed ResolveSeed(string entryFullName, Dictionary<string, ZipArchiveEntry> sidecarIndex)
+    public static PhotoImportSeed ResolveSeed(string entryFullName, SidecarIndex sidecarIndex)
     {
         var normalized = entryFullName.Replace('\\', '/');
-        if (!sidecarIndex.TryGetValue(normalized, out var sidecar))
+        var sidecar = sidecarIndex.Find(normalized);
+        if (sidecar is null)
         {
             return new PhotoImportSeed(FolderDate(normalized), null, null, null, null);
         }
 
         var parsed = ParseSidecar(sidecar);
-        return parsed with { TakenAt = parsed.TakenAt ?? FolderDate(normalized) };
+        return parsed with
+        {
+            TakenAt = parsed.TakenAt ?? FolderDate(normalized),
+            FromSidecar = true,
+            TakenAtFromSidecar = parsed.TakenAt is not null,
+        };
     }
 
-    /// <summary>Maps a sidecar entry name to the media path it describes, or null when
-    /// the entry is not a Takeout sidecar.</summary>
-    private static string? SidecarMediaPath(string fullName)
+    /// <summary>
+    /// Sidecar lookup tolerant of the ways Google Takeout names sidecars:
+    /// <list type="bullet">
+    ///   <item>Both layouts: <c>a.jpg.json</c> (legacy) and <c>a.jpg.supplemental-metadata.json</c>.</item>
+    ///   <item>Truncation: file names are capped (~51 chars), so the suffix becomes
+    ///   <c>.supplemental-metad.json</c>, <c>.suppl.json</c>, <c>.s.json</c>… and very long
+    ///   media names lose their tail (<c>Screenshot_…_com.insta.json</c>).</item>
+    ///   <item>Numbered duplicates: <c>a(1).jpg</c> is described by <c>a.jpg(1).json</c> or
+    ///   <c>a.jpg.supplemental-metadata(1).json</c> — the counter moves to the end.</item>
+    ///   <item>Extension-less sidecars: <c>IMG_1.json</c> for <c>IMG_1.jpg</c>/<c>IMG_1.mp4</c>.</item>
+    ///   <item>Edited copies: <c>a-edited.jpg</c> (localized: <c>-editado</c>, <c>-bearbeitet</c>…)
+    ///   has no sidecar of its own and borrows the original's.</item>
+    /// </list>
+    /// Matching is case-insensitive, Unicode-normalized (NFC) and never crosses directories.
+    /// </summary>
+    public sealed class SidecarIndex
     {
-        if (fullName.EndsWith(SupplementalSuffix, StringComparison.OrdinalIgnoreCase))
+        /// <summary>Truncated sidecar names are matched by prefix only when long enough to
+        /// have plausibly hit the name cap — short names prefix-matching other files
+        /// ("IMG_12.json" vs "IMG_123.jpg") would be false positives.</summary>
+        private const int MinTruncatedNameLength = 40;
+
+        private static readonly Regex CounterPattern = new(@"\((?<n>\d+)\)$", RegexOptions.Compiled);
+
+        /// <summary>Google localizes the edited-copy suffix by account language.</summary>
+        private static readonly string[] EditedSuffixes =
+        [
+            "-edited", "-editado", "-editada", "-bearbeitet", "-bewerkt", "-modifié", "-modifie",
+            "-modificato", "-edytowane", "-redigeret", "-redigerad", "-muokattu", "-upraveno",
+            "-編集済み", "-편집됨", "-已编辑", "-已編輯", "-изменено",
+        ];
+
+        private readonly Dictionary<string, List<Sidecar>> _byDirectory = new(StringComparer.OrdinalIgnoreCase);
+
+        private sealed record Sidecar(string Base, int Counter, bool PossiblyTruncated, ZipArchiveEntry Entry);
+
+        internal void Add(ZipArchiveEntry entry)
         {
-            return fullName[..^SupplementalSuffix.Length];
+            var fullName = Normalize(entry.FullName);
+            if (!fullName.EndsWith(JsonSuffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            var (directory, fileName) = Split(fullName);
+            var name = fileName[..^JsonSuffix.Length];
+
+            // The duplicate counter is always the last thing before ".json".
+            var counter = 0;
+            var counterMatch = CounterPattern.Match(name);
+            if (counterMatch.Success)
+            {
+                counter = int.Parse(counterMatch.Groups["n"].Value, CultureInfo.InvariantCulture);
+                name = name[..counterMatch.Index];
+            }
+
+            // Drop the (possibly truncated) ".supplemental-metadata" marker.
+            var lastDot = name.LastIndexOf('.');
+            if (lastDot > 0)
+            {
+                var tail = name[(lastDot + 1)..];
+                if (tail.Length > 0 && SupplementalMarker.StartsWith(tail, StringComparison.OrdinalIgnoreCase))
+                {
+                    name = name[..lastDot];
+                }
+            }
+
+            if (name.Length == 0)
+            {
+                return;
+            }
+
+            // Length check on the on-disk name without the counter, which Google appends
+            // after truncating.
+            var possiblyTruncated = fileName.Length - (counterMatch.Success ? counterMatch.Length : 0)
+                >= MinTruncatedNameLength;
+
+            if (!_byDirectory.TryGetValue(directory, out var list))
+            {
+                list = [];
+                _byDirectory[directory] = list;
+            }
+
+            list.Add(new Sidecar(name, counter, possiblyTruncated, entry));
         }
 
-        if (fullName.EndsWith(JsonSuffix, StringComparison.OrdinalIgnoreCase))
+        /// <summary>Finds the sidecar describing a media entry, or null.</summary>
+        public ZipArchiveEntry? Find(string mediaFullName)
         {
-            return fullName[..^JsonSuffix.Length];
+            var (directory, fileName) = Split(Normalize(mediaFullName));
+            if (!_byDirectory.TryGetValue(directory, out var sidecars))
+            {
+                return null;
+            }
+
+            // Exact names win, so a media file that happens to look numbered or edited
+            // still pairs with a sidecar written for its literal name.
+            return Match(sidecars, fileName, 0)
+                ?? (TrySplitCounter(fileName, out var original, out var counter)
+                    ? Match(sidecars, original, counter)
+                    : null)
+                ?? (TryStripEdited(fileName, out var unedited)
+                    ? Match(sidecars, unedited, 0)
+                    : null);
         }
 
-        return null;
+        private static ZipArchiveEntry? Match(List<Sidecar> sidecars, string mediaName, int counter)
+        {
+            var stem = Path.GetFileNameWithoutExtension(mediaName);
+            Sidecar? stemMatch = null;
+            Sidecar? prefixMatch = null;
+
+            foreach (var sidecar in sidecars)
+            {
+                if (sidecar.Counter != counter)
+                {
+                    continue;
+                }
+
+                if (sidecar.Base.Equals(mediaName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return sidecar.Entry;
+                }
+
+                if (stem.Length > 0 && sidecar.Base.Equals(stem, StringComparison.OrdinalIgnoreCase))
+                {
+                    stemMatch ??= sidecar;
+                }
+                else if (sidecar.PossiblyTruncated
+                    && mediaName.StartsWith(sidecar.Base, StringComparison.OrdinalIgnoreCase)
+                    && (prefixMatch is null || sidecar.Base.Length > prefixMatch.Base.Length))
+                {
+                    prefixMatch = sidecar;
+                }
+            }
+
+            return (stemMatch ?? prefixMatch)?.Entry;
+        }
+
+        /// <summary><c>a(1).jpg</c> → (<c>a.jpg</c>, 1).</summary>
+        private static bool TrySplitCounter(string fileName, out string original, out int counter)
+        {
+            var extension = Path.GetExtension(fileName);
+            var stem = fileName[..^extension.Length];
+            var match = CounterPattern.Match(stem);
+            if (!match.Success || match.Index == 0)
+            {
+                original = fileName;
+                counter = 0;
+                return false;
+            }
+
+            counter = int.Parse(match.Groups["n"].Value, CultureInfo.InvariantCulture);
+            original = stem[..match.Index] + extension;
+            return true;
+        }
+
+        /// <summary><c>a-edited.jpg</c> → <c>a.jpg</c> (localized suffixes).</summary>
+        private static bool TryStripEdited(string fileName, out string original)
+        {
+            var extension = Path.GetExtension(fileName);
+            var stem = fileName[..^extension.Length];
+            foreach (var suffix in EditedSuffixes)
+            {
+                if (stem.Length > suffix.Length && stem.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    original = stem[..^suffix.Length] + extension;
+                    return true;
+                }
+            }
+
+            original = fileName;
+            return false;
+        }
+
+        private static string Normalize(string fullName) =>
+            fullName.Replace('\\', '/').Normalize(NormalizationForm.FormC);
+
+        private static (string Directory, string FileName) Split(string fullName)
+        {
+            var slash = fullName.LastIndexOf('/');
+            return slash < 0 ? (string.Empty, fullName) : (fullName[..slash], fullName[(slash + 1)..]);
+        }
     }
 
     /// <summary>Parses a Takeout sidecar JSON; a malformed file yields an empty seed so

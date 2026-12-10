@@ -53,13 +53,19 @@ public sealed record VariantFile(string BlobPath, string ContentType, long SizeB
 /// Catalog fields seeded by an import (Google Takeout sidecars or date folders) before
 /// the variant worker runs; EXIF only fills what the seed leaves null. All fields are
 /// optional and independently ignored when absent.
+/// <para><paramref name="FromSidecar"/>: GPS/title/description came from a Takeout sidecar
+/// (authoritative — on a re-import they update an already-stored row).
+/// <paramref name="TakenAtFromSidecar"/>: same for takenAt; false when it is only the
+/// date-folder fallback, which never overrides an existing value.</para>
 /// </summary>
 public sealed record PhotoImportSeed(
     DateTimeOffset? TakenAt,
     double? GpsLatitude,
     double? GpsLongitude,
     string? Title,
-    string? Description)
+    string? Description,
+    bool FromSidecar = false,
+    bool TakenAtFromSidecar = false)
 {
     public bool HasAny => TakenAt is not null || GpsLatitude is not null
         || GpsLongitude is not null || Title is not null || Description is not null;
@@ -382,9 +388,16 @@ public sealed class PhotoService(
         {
             // A re-import that now carries the paired motion file upgrades the
             // still-only row (e.g. the same Takeout archive imported in two parts).
+            var upgraded = false;
             if (isLive && !existing.IsLive)
             {
                 existing.IsLive = true;
+                upgraded = true;
+            }
+
+            upgraded |= BackfillSeed(existing, seed);
+            if (upgraded)
+            {
                 await unitOfWork.SaveChangesAsync(cancellationToken);
             }
 
@@ -498,6 +511,11 @@ public sealed class PhotoService(
             var existing = await photos.FindByContentHashAsync(ownerId, hash, cancellationToken);
             if (existing is not null)
             {
+                if (BackfillSeed(existing, seed))
+                {
+                    await unitOfWork.SaveChangesAsync(cancellationToken);
+                }
+
                 return new PhotoUploadResult(ToDto(existing, []), Duplicated: true);
             }
 
@@ -835,6 +853,16 @@ public sealed class PhotoService(
         row.SizeBytes = sizeBytes;
         row.Format = format;
     }
+
+    /// <summary>Re-import of known bytes: apply the import metadata to the stored row
+    /// (e.g. a sidecar the older importer could not pair). Sidecar values update the
+    /// row; date-folder fallbacks only fill gaps.</summary>
+    private bool BackfillSeed(Photo existing, PhotoImportSeed? seed) =>
+        seed is { HasAny: true }
+        && existing.ApplyReimportMetadata(
+            seed.TakenAt, seed.TakenAtFromSidecar,
+            seed.GpsLatitude, seed.GpsLongitude, seed.Title, seed.Description, seed.FromSidecar,
+            dateTime.UtcNow);
 
     /// <summary>Case-insensitive file-name stem (Takeout pairs share it across folders).</summary>
     private static string StemOf(string fileName) =>
